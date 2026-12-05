@@ -1,0 +1,31 @@
+name: Small synthetic reader and telemetry diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.diagnostic-request]
+permissions: {}
+concurrency:
+  group: synthetic-linux-preflight
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LAB_PUBLIC: ${{ github.event.repository.private == false }}
+    steps:
+      - name: Fetch only this public synthetic lab at its triggering commit
+        shell: bash
+        run: |
+          test "$LAB_PUBLIC" = true
+          test "$GITHUB_REPOSITORY" = DKR7777/sqlite-rsync-synthetic-lab
+          git init -q .
+          git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Numeric channel and fail-closed regression tests
+        run: python3 -B -m unittest -v test_preflight test_cache_gate test_reader_metrics test_diagnostic_events
+      - name: Fresh preflight with unchanged resource limits
+        run: python3 -B preflight.py
+      - name: One supervised small diagnostic with private networking
+        run: sudo -n python3 -B diagnostic_supervisor.py
