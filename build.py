@@ -9,6 +9,11 @@ import time
 import urllib.request
 import zipfile
 
+SOURCE_ID="2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76"
+
+def source_id_valid(value):
+    return value == SOURCE_ID
+
 DOWNLOADS = [
     ("sqlite-src-3540100.zip", "877c6f4996ce7adb368686bce21638de9e3d91534832ad3d9d119037d1bc22ad",
      {"sqlite-src-3540100/tool/sqlite3_rsync.c":"sqlite3_rsync.official.c"}),
@@ -68,7 +73,7 @@ def build(root, code):
         r=subprocess.run(cmd,capture_output=True,timeout=300)
         if r.returncode: raise RuntimeError("compile_step_"+str(i))
     version=subprocess.run([str(root/"rsync-lab"),"--version"],capture_output=True,text=True,check=True).stdout.strip()
-    if not version.startswith("3.54.1 "): raise RuntimeError("wrong_version")
-    return {"downloads":provenance,"version":version,"variant_sha256":hashlib.sha256(patched.encode()).hexdigest(),
+    if not source_id_valid(version): raise RuntimeError("wrong_source_id")
+    return {"downloads":provenance,"version":"3.54.1","source_id":version,"variant_sha256":hashlib.sha256(patched.encode()).hexdigest(),
             "binary_sha256":hashlib.sha256((root/"rsync-lab").read_bytes()).hexdigest(),
             "build_options":"O0, SQLITE_ENABLE_DBPAGE_VTAB, THREADSAFE=0, MAX_MMAP_SIZE=0"}
