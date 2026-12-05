@@ -1,6 +1,9 @@
 name: Synthetic Linux preflight
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.preflight-request]
 permissions: {}
 concurrency:
   group: synthetic-linux-preflight
