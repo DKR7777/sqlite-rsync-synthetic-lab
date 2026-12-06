@@ -28,7 +28,7 @@ jobs:
           git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
       - name: Regression tests and IO classification
-        run: python3 -B -m unittest -v test_preflight test_cache_gate test_reader_metrics test_diagnostic_events test_async_reader test_stop_evidence test_recovery test_build_version
+        run: python3 -B -m unittest -v test_preflight test_cache_gate test_reader_metrics test_diagnostic_events test_async_reader test_stop_evidence test_recovery test_build_version test_recovery_stop test_cache_policy
       - name: Fresh preflight on this runner
         run: python3 -B preflight.py
       - name: One resource-limited synthetic SSH case

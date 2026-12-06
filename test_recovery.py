@@ -36,6 +36,9 @@ class IOProbeTests(unittest.TestCase):
     def test_futex_is_not_io(self):
         self.set_observation('D','futex_wait','202 0x3 0 0 0',self.root/'partial.sqlite')
         self.assertIsNone(blocked_file_io(42,self.root,self.proc))
+    def test_journal_commit_wait_on_actual_file_sync(self):
+        self.set_observation('D','jbd2_log_wait_commit','75 0x3 0 0 0',self.root/'partial.sqlite')
+        self.assertEqual(blocked_file_io(42,self.root,self.proc)['syscall'],'fdatasync')
 
 
 if __name__=='__main__':unittest.main()

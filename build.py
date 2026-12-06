@@ -68,7 +68,8 @@ def build(root, code):
     commands=[
         ["cc","-O0","-DSQLITE_ENABLE_DBPAGE_VTAB","-DSQLITE_THREADSAFE=0","-DSQLITE_MAX_MMAP_SIZE=0","-c",str(root/"sqlite3.c"),"-o",str(root/"sqlite3.o")],
         ["cc","-O0",str(root/"sqlite3_rsync.lab.c"),str(root/"sqlite3.o"),"-ldl","-lm","-o",str(root/"rsync-lab")],
-        ["cc","-O2","-shared","-fPIC",str(code/"cache_shim.c"),"-ldl","-o",str(root/"cache_shim.so")]]
+        ["cc","-O2","-shared","-fPIC",str(code/"cache_shim.c"),"-ldl","-o",str(root/"cache_shim.so")],
+        ["cc","-O2","-shared","-fPIC",str(code/"replica_cache.c"),"-ldl","-o",str(root/"replica_cache.so")]]
     for i,cmd in enumerate(commands):
         r=subprocess.run(cmd,capture_output=True,timeout=300)
         if r.returncode: raise RuntimeError("compile_step_"+str(i))

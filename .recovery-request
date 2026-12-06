@@ -1,1 +1,1 @@
-2026-12-06 representative SSH copy and observed blocked-file-IO stop, authentication prerequisite qualified
+2026-12-06 representative SSH copy and blocked-I/O stop; measured opening -> justified fixed 64 MiB total cache; source mounts read-only; bounded temporary replica cache

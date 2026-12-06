@@ -13,7 +13,7 @@ def blocked_file_io(pid,root,proc=Path('/proc')):
         stat=(base/'stat').read_text().rsplit(')',1)[1].split()
         if stat[0]!='D':return None
         wchan=(base/'wchan').read_text().strip()
-        if not re.search(r'folio|page|io_schedule|blk|balance_dirty|wb_wait',wchan):return None
+        if not re.search(r'folio|page|io_schedule|blk|balance_dirty|wb_wait|jbd2_log_wait_commit|rq_qos_wait|throtl',wchan):return None
         call=(base/'syscall').read_text().split();number=int(call[0]);fd=int(call[1],0)
         if number not in SYSCALLS:return None
         path=os.readlink(base/'fd'/str(fd))

@@ -53,12 +53,16 @@ def phase(root,code,mode,device,witness):
            "IOReadBandwidthMax=/dev/block/"+device+" 8388608",
            "IOWriteBandwidthMax=/dev/block/"+device+" 8388608"]
     if mode!="build": props.append("PrivateNetwork=yes")
+    binds=[]
+    if mode in ('copy','stop','verify_copy','verify_stop'):
+        binds += [str(root/n)+':'+str(root/n) for n in ('source.sqlite','source.sqlite-wal')]
     if mode in ('ssh_isolated','copy','stop'):
         # A fictitious, non-usable password field, visible only in this unit's mount namespace.
         # Never read or edit the runner's shadow file or any existing account.
         shadow=root/'synthetic-shadow'
         shadow.write_text('root:synthetic-disabled-password:0:0:99999:7:::\n');shadow.chmod(0o600)
-        props.append('BindReadOnlyPaths='+str(shadow)+':/etc/shadow')
+        binds.append(str(shadow)+':/etc/shadow')
+    if binds:props.append('BindReadOnlyPaths='+' '.join(binds))
     created=False; previous=first; cpu_busy=0.;slow=0;last_log=0
     try:
         if mode in ('copy','stop'):collector=Collector(sockdir/'events','/system.slice/'+unit)
@@ -162,7 +166,7 @@ def phase(root,code,mode,device,witness):
         reasons.append("supervisor_"+type(e).__name__)
     finally:
         # Capture partial progress even after a safety stop; never label it a pass.
-        for name in ("fixture","fixture-progress","transfer-pid"):
+        for name in ("fixture","fixture-progress","transfer-pid","source-protection"):
             if (root/(name+".json")).exists():
                 result[name]=json.loads((root/(name+".json")).read_text())
         if created:

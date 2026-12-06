@@ -133,10 +133,11 @@ def transfer(mode,sockpath):
     rt=threading.Thread(target=reader);rt.start();time.sleep(15)
     phase[0]='load';state('ssh_copy',True);emit('control','phase',phase='load')
     target=ROOT/('replica.sqlite' if mode=='copy' else 'partial.sqlite')
+    replica_env=dict(os.environ,LD_PRELOAD=str(ROOT/'replica_cache.so'),SYNTHETIC_REPLICA=str(target),REPLICA_COUNTERS=str(ROOT/'replica-counters.jsonl'))
     started=time.monotonic()
     p=subprocess.Popen([str(ROOT/'rsync-lab'),'lab:'+str(ROOT/'source.sqlite'),str(target),
                         '--ssh',str(ROOT/'ssh-run'),'--exe',str(ROOT/'origin-run')],
-                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=replica_env)
     put('transfer-pid.json',dict(pid=p.pid,sshd_pid=server.pid,transport='openssh_private_loopback',mode=mode))
     rc=p.wait(timeout=650)
     if rc!=0:raise RuntimeError('rsync_nonzero')
@@ -149,8 +150,11 @@ def transfer(mode,sockpath):
     counts=[json.loads(line) for line in (ROOT/'source-counters.jsonl').read_text().splitlines()]
     assert sum(x['read_bytes'] for x in counts)>=meta['source_bytes'],'source_read_coverage'
     assert all(x['advice_errors']==0 for x in counts),'source_eviction_errors'
+    replica_counts=[json.loads(line) for line in (ROOT/'replica-counters.jsonl').read_text().splitlines()]
+    assert sum(x['written_bytes'] for x in replica_counts)>=meta['source_bytes'],'replica_write_coverage'
+    assert sum(x['flushes'] for x in replica_counts)>0 and all(x['failures']==0 for x in replica_counts),'replica_cache_control'
     emit('control','phase',phase='done');emit('control','complete')
-    return dict(seconds=duration,source_metadata_unchanged=True,source_counters=counts,transport='openssh_private_loopback',replica_bytes=target.stat().st_size)
+    return dict(replica_counters=replica_counts,seconds=duration,source_metadata_unchanged=True,source_counters=counts,transport='openssh_private_loopback',replica_bytes=target.stat().st_size)
 
 
 def verify(mode):
@@ -165,7 +169,8 @@ def verify(mode):
     result=dict(source=source,source_metadata_unchanged=True,source_physical_sha256_compared=False)
     if mode=='verify_copy':
         state('replica_integrity',True)
-        r=subprocess.run(['/usr/bin/python3','-B',str(CODE/'recovery_verify.py'),str(ROOT),'replica'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=600)
+        replica_env=dict(os.environ,LD_PRELOAD=str(ROOT/'replica_cache.so'),SYNTHETIC_REPLICA=str(ROOT/'replica.sqlite'),REPLICA_COUNTERS=str(ROOT/'verify-replica-counters.jsonl'))
+        r=subprocess.run(['/usr/bin/python3','-B',str(CODE/'recovery_verify.py'),str(ROOT),'replica'],env=replica_env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=600)
         assert r.returncode==0,'replica_verification_failed';result['replica']=json.loads(r.stdout)
     else:result['partial_promoted']=False
     return result
@@ -186,6 +191,10 @@ def main():
         if time.monotonic()>deadline:os._exit(96)
         time.sleep(.05)
     try:
+        if mode in ('copy','stop','verify_copy','verify_stop'):
+            result['source_mounts_readonly']=all(os.statvfs(ROOT/n).f_flag & os.ST_RDONLY for n in ('source.sqlite','source.sqlite-wal'))
+            if not result['source_mounts_readonly']:raise RuntimeError('source_readonly_mount_unverified')
+            put('source-protection.json',dict(main_readonly=True,wal_readonly=True,checked_before_sql=True))
         if mode=='build':state('build');result.update(build(ROOT,CODE))
         elif mode=='build_observer':
             state('build_observer')
