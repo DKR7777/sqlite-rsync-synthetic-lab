@@ -1,0 +1,35 @@
+name: Representative synthetic SSH transfer and stop during file IO
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.recovery-request]
+permissions: {}
+concurrency:
+  group: synthetic-recovery-qualification
+  cancel-in-progress: false
+jobs:
+  representative:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [copy, stop]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LAB_PUBLIC: ${{ github.event.repository.private == false }}
+    steps:
+      - name: Fetch only this public synthetic lab at its triggering commit
+        shell: bash
+        run: |
+          test "$LAB_PUBLIC" = true
+          test "$GITHUB_REPOSITORY" = DKR7777/sqlite-rsync-synthetic-lab
+          git init -q .
+          git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Regression tests and IO classification
+        run: python3 -B -m unittest -v test_preflight test_cache_gate test_reader_metrics test_diagnostic_events test_async_reader test_stop_evidence test_recovery test_build_version
+      - name: Fresh preflight on this runner
+        run: python3 -B preflight.py
+      - name: One resource-limited synthetic SSH case
+        run: sudo -n python3 -B recovery_supervisor.py ${{ matrix.case }}

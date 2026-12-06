@@ -1,0 +1,184 @@
+"""Synthetic-only rsync over private SSH; no production address or credential."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from build import build
+import representative_worker as representative
+from representative_residency import evict,resident
+from diagnostic_worker import read_queries
+from diagnostic_events import Emitter,safe_emit
+
+ROOT=Path(sys.argv[2]).resolve() if len(sys.argv)>2 else None
+CODE=Path(__file__).resolve().parent
+OWNER=None
+MIB=1024**2
+
+
+def put(name,value):
+    p=ROOT/name;tmp=p.with_name(p.name+'.tmp');tmp.write_text(json.dumps(value,sort_keys=True));tmp.replace(p)
+
+
+def state(stage,active=False):put('state.json',dict(stage=stage,cache_active=active))
+
+
+def stats():
+    return {n:{k:getattr((ROOT/n).stat(),k) for k in ('st_size','st_mtime_ns','st_ctime_ns')}
+            for n in ('source.sqlite','source.sqlite-wal')}
+
+
+def fixture():
+    global OWNER
+    representative.ROOT=ROOT
+    meta=representative.fixture()
+    OWNER=sqlite3.connect(ROOT/'source.sqlite')
+    OWNER.executescript('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA synchronous=FULL')
+    # 32 committed synthetic generations, final values identical to generation 4.
+    for index in range(32):representative.update(OWNER,index%4+1)
+    evict(ROOT/'source.sqlite');evict(ROOT/'source.sqlite-wal')
+    assert 32*MIB <= (ROOT/'source.sqlite-wal').stat().st_size < 40*MIB
+    meta['source_metadata']=stats();meta['wal_commits']=32;meta['final_generation']=4
+    put('fixture.json',meta)
+    # Deliberately keep this connection alive until the lab unit is stopped.
+    return meta
+
+
+def prepare_ssh():
+    for exe in ('/usr/bin/ssh','/usr/bin/ssh-keygen','/usr/sbin/sshd'):
+        if not Path(exe).is_file():raise RuntimeError('ssh_prerequisite_missing')
+    for name in ('host','client'):
+        r=subprocess.run(['/usr/bin/ssh-keygen','-q','-t','ed25519','-N','','-C','synthetic-lab-only','-f',str(ROOT/name)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+        if r.returncode:raise RuntimeError('ephemeral_lab_key_generation')
+    hosttype,hostpub,*_= (ROOT/'host.pub').read_text().split()
+    (ROOT/'known').write_text('[127.0.0.1]:22222 '+hosttype+' '+hostpub+'\n')
+    (ROOT/'client.conf').write_text('\n'.join([
+        'Host lab',' HostName 127.0.0.1',' Port 22222',' User root',
+        ' IdentityFile '+str(ROOT/'client'),' UserKnownHostsFile '+str(ROOT/'known'),
+        ' StrictHostKeyChecking yes',' IdentitiesOnly yes',' BatchMode yes',
+        ' UpdateHostKeys no',' ForwardAgent no',' ClearAllForwardings yes',
+        ' PermitLocalCommand no',' ConnectTimeout 5',' LogLevel ERROR',' Compression no'])+'\n')
+    (ROOT/'sshd.conf').write_text('\n'.join([
+        'Port 22222','ListenAddress 127.0.0.1','HostKey '+str(ROOT/'host'),
+        'PidFile '+str(ROOT/'sshd.pid'),'AuthorizedKeysFile '+str(ROOT/'client.pub'),
+        'PasswordAuthentication no','KbdInteractiveAuthentication no','UsePAM no',
+        'PermitRootLogin prohibit-password','AuthenticationMethods publickey',
+        'AllowUsers root','PermitTTY no','AllowTcpForwarding no','AllowAgentForwarding no',
+        'UseDNS no','PrintMotd no','LogLevel QUIET'])+'\n')
+    runtime=Path('/run/sshd')
+    if not runtime.exists():runtime.mkdir(mode=0o755)
+    origin=ROOT/'origin-run';client=ROOT/'ssh-run'
+    origin.write_text('#!/bin/sh\nexec /usr/bin/env LD_PRELOAD='+shlex.quote(str(ROOT/'cache_shim.so'))+
+                     ' SYNTHETIC_SOURCE='+shlex.quote(str(ROOT/'source.sqlite'))+
+                     ' SYNTHETIC_COUNTERS='+shlex.quote(str(ROOT/'source-counters.jsonl'))+
+                     ' '+shlex.quote(str(ROOT/'rsync-lab'))+' "$@"\n')
+    client.write_text('#!/bin/sh\nexec /usr/bin/ssh -F '+shlex.quote(str(ROOT/'client.conf'))+' "$@"\n')
+    origin.chmod(0o700);client.chmod(0o700)
+    p=subprocess.Popen(['/usr/sbin/sshd','-D','-e','-f',str(ROOT/'sshd.conf')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    deadline=time.monotonic()+5
+    while True:
+        if p.poll() is not None:raise RuntimeError('sshd_start_failed')
+        try:
+            with socket.create_connection(('127.0.0.1',22222),timeout=.1):break
+        except OSError:
+            if time.monotonic()>deadline:raise RuntimeError('sshd_start_timeout')
+            time.sleep(.05)
+    return p
+
+
+def transfer(mode,sockpath):
+    global OWNER
+    meta=json.loads((ROOT/'fixture.json').read_text())
+    assert stats()==meta['source_metadata'],'source_changed_before_copy'
+    OWNER=sqlite3.connect('file:'+str(ROOT/'source.sqlite')+'?mode=ro',uri=True)
+    OWNER.executescript('PRAGMA query_only=ON; PRAGMA cache_size=-1024; PRAGMA mmap_size=0')
+    assert OWNER.execute('SELECT generation FROM meta').fetchone()==(4,)
+    emitter=Emitter(sockpath)
+    def emit(role,kind,**fields):return safe_emit(emitter,role,kind,**fields)
+    emit('control','hello');emit('control','fixture',bytes=meta['source_bytes'],rows=meta['padding_rows'],wal=meta['source_metadata']['source.sqlite-wal']['st_size'])
+    server=prepare_ssh()
+    handshake=subprocess.run([str(ROOT/'ssh-run'),'lab','true'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+    if handshake.returncode:raise RuntimeError('private_ssh_authentication_failed')
+    phase=['baseline'];stop=threading.Event()
+    def reader():
+        try:
+            c=sqlite3.connect('file:'+str(ROOT/'source.sqlite')+'?mode=ro',uri=True,timeout=.25)
+            read_queries(c,meta['padding_rows'],phase,stop,emit);c.close()
+        except Exception:emit('reader','error');os._exit(91)
+    state('reader_baseline',True);emit('control','phase',phase='baseline')
+    rt=threading.Thread(target=reader);rt.start();time.sleep(15)
+    phase[0]='load';state('ssh_copy',True);emit('control','phase',phase='load')
+    target=ROOT/('replica.sqlite' if mode=='copy' else 'partial.sqlite')
+    started=time.monotonic()
+    p=subprocess.Popen([str(ROOT/'rsync-lab'),'lab:'+str(ROOT/'source.sqlite'),str(target),
+                        '--ssh',str(ROOT/'ssh-run'),'--exe',str(ROOT/'origin-run')],
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    put('transfer-pid.json',dict(pid=p.pid,sshd_pid=server.pid,transport='openssh_private_loopback',mode=mode))
+    rc=p.wait(timeout=650)
+    if rc!=0:raise RuntimeError('rsync_nonzero')
+    if mode=='stop':raise RuntimeError('no_blocked_io_stop_before_completion')
+    duration=time.monotonic()-started
+    phase[0]='after';state('reader_after',True);emit('control','phase',phase='after');time.sleep(15)
+    stop.set();rt.join(timeout=3)
+    assert not rt.is_alive(),'reader_stop'
+    assert stats()==meta['source_metadata'],'source_metadata_changed'
+    counts=[json.loads(line) for line in (ROOT/'source-counters.jsonl').read_text().splitlines()]
+    assert sum(x['read_bytes'] for x in counts)>=meta['source_bytes'],'source_read_coverage'
+    assert all(x['advice_errors']==0 for x in counts),'source_eviction_errors'
+    emit('control','phase',phase='done');emit('control','complete')
+    return dict(seconds=duration,source_metadata_unchanged=True,source_counters=counts,transport='openssh_private_loopback',replica_bytes=target.stat().st_size)
+
+
+def verify(mode):
+    meta=json.loads((ROOT/'fixture.json').read_text())
+    assert stats()==meta['source_metadata'],'source_metadata_changed'
+    state('source_integrity',True)
+    # This subprocess uses the same bounded source read shim, including its 8 MiB/s cap.
+    env=dict(os.environ,LD_PRELOAD=str(ROOT/'cache_shim.so'),SYNTHETIC_SOURCE=str(ROOT/'source.sqlite'),SYNTHETIC_COUNTERS=str(ROOT/'verify-counters.jsonl'))
+    r=subprocess.run(['/usr/bin/python3','-B',str(CODE/'recovery_verify.py'),str(ROOT),'source'],env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=400)
+    assert r.returncode==0,'source_integrity_failed';source=json.loads(r.stdout)
+    assert stats()==meta['source_metadata'],'source_verification_changed_metadata'
+    result=dict(source=source,source_metadata_unchanged=True,source_physical_sha256_compared=False)
+    if mode=='verify_copy':
+        state('replica_integrity',True)
+        r=subprocess.run(['/usr/bin/python3','-B',str(CODE/'recovery_verify.py'),str(ROOT),'replica'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=600)
+        assert r.returncode==0,'replica_verification_failed';result['replica']=json.loads(r.stdout)
+    else:result['partial_promoted']=False
+    return result
+
+
+def main():
+    mode=sys.argv[1];result=dict(mode=mode,status='failed')
+    assert ROOT.name.startswith('sqlite-rsync-fictif-')
+    def watchdog():
+        while True:
+            try:
+                if time.time()-(ROOT/'lease').stat().st_mtime>3:os._exit(97)
+            except FileNotFoundError:os._exit(98)
+            time.sleep(.2)
+    threading.Thread(target=watchdog,daemon=True).start()
+    deadline=time.monotonic()+15
+    while not (ROOT/'GO').exists():
+        if time.monotonic()>deadline:os._exit(96)
+        time.sleep(.05)
+    try:
+        if mode=='build':state('build');result.update(build(ROOT,CODE))
+        elif mode=='fixture':result.update(fixture())
+        elif mode in ('copy','stop'):result.update(transfer(mode,sys.argv[3]))
+        elif mode in ('verify_copy','verify_stop'):result.update(verify(mode))
+        else:raise RuntimeError('unknown_mode')
+        result['status']='pass'
+    except Exception as e:
+        import re
+        result['error']=str(e) if re.fullmatch('[a-z0-9_]+',str(e)) else type(e).__name__
+    put(mode+'-result.json',result)
+    time.sleep(20)
+
+
+if __name__=='__main__':main()
