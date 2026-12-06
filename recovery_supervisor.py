@@ -11,7 +11,7 @@ import time
 import urllib.request
 import preflight
 from representative_residency import resident
-from cache_gate import cache_reasons
+from cache_policy import cache_reasons, BOUND, LEGACY_BOUND, monitor_source
 from diagnostic_supervisor import Collector
 from recovery_stop import stop_and_prove, identity
 from io_probe import group_blocked_io
@@ -19,7 +19,7 @@ from reader_metrics import describe
 import sys
 
 MIB=1024**2
-BOUND=16*MIB
+
 
 
 class Witness(http.server.BaseHTTPRequestHandler):
@@ -32,7 +32,7 @@ def checked(args): return preflight.command(args)
 
 
 def phase(root,code,mode,device,witness):
-    modes=['build','fixture','copy','stop','verify_copy','verify_stop','ssh_original','ssh_isolated']
+    modes=['build','fixture','copy','stop','verify_copy','verify_stop','ssh_original','ssh_isolated','build_observer','fixture_open','opening']
     unit="sqlite-rsync-diagnostic-"+str(os.getpid())+str(modes.index(mode))+".service"
     sockdir=Path(tempfile.mkdtemp(prefix='sqr-'));collector=None;fault_trigger=None;blocked_previous=None;blocked_since=None
     copy_started=None
@@ -42,6 +42,7 @@ def phase(root,code,mode,device,witness):
     if reasons:
         shutil.rmtree(sockdir)
         return dict(result,reasons=reasons,status="refused")
+    (root/"state.json").write_text(json.dumps({"stage":"starting_"+mode}))
     (root/"GO").unlink(missing_ok=True)
     (root/"lease").touch()
     props=["CPUQuota=25%","CPUQuotaPeriodSec=100ms","MemoryMax=402653184","MemorySwapMax=0",
@@ -61,8 +62,10 @@ def phase(root,code,mode,device,witness):
     created=False; previous=first; cpu_busy=0.;slow=0;last_log=0
     try:
         if mode in ('copy','stop'):collector=Collector(sockdir/'events','/system.slice/'+unit)
+        worker_command=["/usr/bin/python3","-B",str(code/"recovery_worker.py"),mode,str(root),str(sockdir/"events")]
+        if mode=="opening":worker_command=["/usr/bin/env","LD_PRELOAD="+str(root/"opening_probe.so"),"SYNTHETIC_SOURCE="+str(root/"source.sqlite")]+worker_command
         checked(["systemd-run","--quiet","--unit="+unit]+["--property="+x for x in props]
-                +["/usr/bin/python3","-B",str(code/"recovery_worker.py"),mode,str(root),str(sockdir/"events")])
+                +worker_command)
         created=True
         rel=checked(["systemctl","show",unit,"--property=ControlGroup","--value"])
         if rel!="/system.slice/"+unit: raise RuntimeError("cgroup_path")
@@ -84,6 +87,10 @@ def phase(root,code,mode,device,witness):
                 if os.readlink('/proc/'+pid+'/ns/net')==os.readlink('/proc/self/ns/net'):raise RuntimeError('private_network')
             result['network_namespace_private']=True
         if collector is not None:collector.thread.start()
+        if monitor_source(mode):
+            result["before_sql_release"]={"at":time.monotonic(),"source_resident":resident(root/"source.sqlite"),"wal_resident":resident(root/"source.sqlite-wal"),"limit_bytes":BOUND}
+            reasons+=cache_reasons(result["before_sql_release"]["source_resident"],result["before_sql_release"]["wal_resident"])
+            if reasons:raise RuntimeError("initial_cache_guard")
         (root/"GO").touch()
         while not reasons:
             tick=time.monotonic();(root/"lease").touch()
@@ -111,10 +118,11 @@ def phase(root,code,mode,device,witness):
             last_tick=tick;previous=s
             s["wal_bytes"]=(root/"source.sqlite-wal").stat().st_size if (root/"source.sqlite-wal").exists() else 0
             if s["wal_bytes"]>64*MIB: reasons.append("wal_over_64MiB")
-            if st.get("cache_active"):
+            if monitor_source(mode):
                 s["source_resident"]=resident(root/"source.sqlite")
                 s["wal_resident"]=resident(root/"source.sqlite-wal")
                 s["replica_resident"]=resident(root/"replica.sqlite")
+                s["legacy_16MiB_exceeded"]=s["source_resident"]+s["wal_resident"]>LEGACY_BOUND
                 reasons+=cache_reasons(s["source_resident"],s["wal_resident"])
             if collector is not None:
                 with collector.lock:
@@ -192,15 +200,15 @@ def main():
     code=Path(__file__).resolve().parent
     root=Path(tempfile.mkdtemp(prefix="sqlite-rsync-fictif-",dir=code))
     case=sys.argv[1]
-    if case not in ('copy','stop','ssh_original','ssh_isolated'):raise ValueError('case')
-    out={"schema":1,"scope":"synthetic-only-ssh-recovery","case":case,"phases":[],"production_access":False}
+    if case not in ('copy','stop','ssh_original','ssh_isolated','opening'):raise ValueError('case')
+    out={"schema":1,"scope":"synthetic-only-ssh-recovery","case":case,"cache_limit_bytes":BOUND,"phases":[],"production_access":False}
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Witness)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     try:
         device=checked(["findmnt","-n","-o","MAJ:MIN","-T",str(root)])
         block=Path("/sys/dev/block",device).resolve()
         if (block/"partition").exists(): device=(block.parent/"dev").read_text().strip()
-        stages=(case,) if case.startswith('ssh_') else ('ssh_isolated',"build","fixture",case,"verify_"+case)
+        stages=('build_observer','fixture_open','opening') if case=='opening' else (case,) if case.startswith('ssh_') else ('ssh_isolated',"build","fixture",case,"verify_"+case)
         for mode in stages:
             p=phase(root,code,mode,device,server);out["phases"].append(p)
             if p["status"]!="pass": break

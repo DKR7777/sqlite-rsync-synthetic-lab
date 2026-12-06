@@ -35,9 +35,10 @@ def stats():
             for n in ('source.sqlite','source.sqlite-wal')}
 
 
-def fixture():
+def fixture(small=False):
     global OWNER
     representative.ROOT=ROOT
+    if small:representative.TARGET=16*MIB
     meta=representative.fixture()
     OWNER=sqlite3.connect(ROOT/'source.sqlite')
     OWNER.executescript('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA synchronous=FULL')
@@ -110,6 +111,7 @@ def prepare_ssh(isolated=True):
 
 def transfer(mode,sockpath):
     global OWNER
+    state('before_initial_sqlite_access',True)
     meta=json.loads((ROOT/'fixture.json').read_text())
     assert stats()==meta['source_metadata'],'source_changed_before_copy'
     OWNER=sqlite3.connect('file:'+str(ROOT/'source.sqlite')+'?mode=ro',uri=True)
@@ -185,6 +187,15 @@ def main():
         time.sleep(.05)
     try:
         if mode=='build':state('build');result.update(build(ROOT,CODE))
+        elif mode=='build_observer':
+            state('build_observer')
+            r=subprocess.run(['cc','-O2','-shared','-fPIC',str(CODE/'opening_probe.c'),'-ldl','-o',str(ROOT/'opening_probe.so')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+            if r.returncode:raise RuntimeError('observer_compile_failed')
+            result['observer_sha256']=hashlib.sha256((ROOT/'opening_probe.so').read_bytes()).hexdigest()
+        elif mode=='fixture_open':result.update(fixture(small=True))
+        elif mode=='opening':
+            import opening_worker
+            state('opening_observed_from_start',True);result.update(opening_worker.measure(ROOT))
         elif mode=='fixture':result.update(fixture())
         elif mode in ('copy','stop'):result.update(transfer(mode,sys.argv[3]))
         elif mode in ('ssh_original','ssh_isolated'):

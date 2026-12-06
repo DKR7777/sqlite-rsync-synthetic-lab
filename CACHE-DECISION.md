@@ -1,0 +1,13 @@
+# Synthetic opening measurement: budget rationale before execution
+
+The original 16 MiB source+WAL page-residency threshold was an initial study target, not a SQLite correctness requirement or a Linux hard limit. A WAL may be read incrementally; it does not inherently require its whole file to be resident. However, the current cold-opening harness previously left 32.332 MiB resident with a 32.313 MiB WAL before starting sqlite3_rsync. Repeating that opening with a 16 MiB total guard cannot qualify this observed implementation.
+
+For exactly one targeted experiment, allow at most 64 MiB total source+WAL residency, sampled from before the first SQLite access, including fixture construction. Budget: approximately 33 MiB WAL, 16 MiB main working allowance, rounded up with transient headroom. The ceiling remains fixed, not scaled automatically with file growth. 64 MiB is 2.084% of the unchanged 3 GiB minimum host reserve, an increase of 48 MiB (1.563% of that reserve). It is within, not an addition to, the unchanged 384 MiB worker memory limit when those pages are charged to that cgroup; shared cache attribution must still be observed separately.
+
+All other safeguards remain unchanged: initial host reserve 4 GiB, runtime 3 GiB, disk reserve 15 GiB, 0.25 CPU, 384 MiB worker memory, no swap, tasks 16, block I/O 8 MiB/s each direction, WAL maximum 64 MiB, file 2 GiB laboratory-only, memory PSI full avg10 >0 refusal, OOM/swap and latency guards, independent stop 3 seconds. A cache measurement error refuses the case. No production service or checkpoint is accessed.
+
+The single experiment creates a 16 MiB fictitious main database with approximately 32 MiB WAL, terminates its owner as in the previous harness, then measures one cold read-only opening. An observer-only preload counts source/WAL read calls and bytes without eviction, pacing or content logging. Checkpoints before connect, after connect, pragmas and first query distinguish the actual access. Source metadata and a full small-database integrity check are verified. No large transfer occurs in this experiment. The supervisor observes mincore continuously from before GO; the previous cache_active gap is removed.
+
+The 64 MiB envelope is justified for this laboratory measurement only. Decide whether to retain it for representative tests from the observed memory/PSI/latency/cleanup evidence; never infer production capacity from the GitHub runner. Do not retry a refused opening or hide its peak with a late eviction.
+
+References: SQLite WAL recovery https://www.sqlite.org/wal.html ; cgroup memory accounting and limits https://docs.kernel.org/admin-guide/cgroup-v2.html .

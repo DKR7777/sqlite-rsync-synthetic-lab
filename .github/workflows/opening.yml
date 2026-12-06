@@ -1,0 +1,27 @@
+name: Single synthetic cold SQLite opening measurement
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.opening-request]
+permissions: {}
+jobs:
+  opening:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LAB_PUBLIC: ${{ github.event.repository.private == false }}
+    steps:
+      - name: Fetch only the public synthetic lab
+        run: |
+          test "$LAB_PUBLIC" = true
+          test "$GITHUB_REPOSITORY" = DKR7777/sqlite-rsync-synthetic-lab
+          git init -q .
+          git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Regression tests
+        run: python3 -B -m unittest discover -p 'test_*.py'
+      - name: Fresh preflight on this runner
+        run: python3 -B preflight.py
+      - name: One small cold opening with representative WAL
+        run: sudo -n python3 -B recovery_supervisor.py opening
