@@ -39,9 +39,11 @@ def compress_one(src,dest):
     with src.open('rb',buffering=0) as f, dest.open('xb') as raw:
         os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_RANDOM)
         with gzip.GzipFile(filename='',mode='wb',fileobj=raw,compresslevel=1,mtime=0) as gz:
-            while block:=f.read(64*1024):
+            while block:=f.read(MIB):
                 h.update(block);gz.write(block);total+=len(block)
-                os.posix_fadvise(f.fileno(),total-len(block),len(block),os.POSIX_FADV_DONTNEED)
+                # Whole-inode advice avoids partial folio/range eviction being
+                # ignored. Only this allowlisted, immutable fictitious file.
+                os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_DONTNEED)
                 assert raw.tell()<=MAX_COMPRESSED,'compressed_size'
                 pace(total,started)
         raw.flush();os.fsync(raw.fileno())

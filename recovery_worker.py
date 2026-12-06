@@ -183,6 +183,30 @@ def verify_separate(kind):
                 seconds=time.monotonic()-started,counters=counts,validation_kind=kind)
 
 
+def handoff_probe():
+    import shutil
+    from synthetic_handoff import pack,unpack,pace
+    state('handoff_probe_byte_patterns',True)
+    # 128 MiB of explicitly fictitious byte patterns, not a SQLite integrity
+    # fixture. Tests the newly introduced export/import cache path only.
+    for name,size in [('source.sqlite',96*MIB),('source.sqlite-wal',32*MIB)]:
+        started=time.monotonic();total=0
+        block=b'FICTITIOUS-HANDOFF-CACHE-PROBE-ONLY'.ljust(1024,b'.')*1024
+        with (ROOT/name).open('xb',buffering=0) as f:
+            while total<size:
+                f.write(block);total+=len(block);os.fsync(f.fileno())
+                os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_DONTNEED);pace(total,started)
+    put('fixture.json',dict(final_generation=4,wal_commits=32,probe_only=True))
+    context=dict(probe_only=True)
+    exported=pack(ROOT,'source','copy',context)
+    dest=ROOT/'sqlite-rsync-fictif-probe-import';dest.mkdir()
+    imported=unpack(dest,ROOT/'export_source',exported['manifest_sha256'],'source',context)
+    shutil.rmtree(dest);shutil.rmtree(ROOT/'export_source')
+    for name in ('source.sqlite','source.sqlite-wal','fixture.json'):(ROOT/name).unlink()
+    return dict(probe_only=True,sqlite_integrity_claimed=False,main_bytes=96*MIB,wal_bytes=32*MIB,
+                exact_digest_roundtrip=True,temporary_probe_removed=True,exported_files=exported['files'])
+
+
 def main():
     mode=sys.argv[1];result=dict(mode=mode,status='failed')
     assert ROOT.name.startswith('sqlite-rsync-fictif-')
@@ -202,7 +226,8 @@ def main():
             result['source_mounts_readonly']=all(os.statvfs(ROOT/n).f_flag & os.ST_RDONLY for n in ('source.sqlite','source.sqlite-wal'))
             if not result['source_mounts_readonly']:raise RuntimeError('source_readonly_mount_unverified')
             put('source-protection.json',dict(main_readonly=True,wal_readonly=True,checked_before_sql=True))
-        if mode=='build':state('build');result.update(build(ROOT,CODE))
+        if mode=='handoff_probe':result.update(handoff_probe())
+        elif mode=='build':state('build');result.update(build(ROOT,CODE))
         elif mode=='build_observer':
             state('build_observer')
             r=subprocess.run(['cc','-O2','-shared','-fPIC',str(CODE/'opening_probe.c'),'-ldl','-o',str(ROOT/'opening_probe.so')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)

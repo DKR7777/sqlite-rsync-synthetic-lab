@@ -32,7 +32,7 @@ def checked(args): return preflight.command(args)
 
 
 def phase(root,code,mode,device,witness):
-    modes=['build','fixture','copy','stop','verify_copy','verify_stop','ssh_original','ssh_isolated','build_observer','fixture_open','opening','export_source','export_replica','import_source','import_replica','verify_source','verify_replica','build_helpers']
+    modes=['build','fixture','copy','stop','verify_copy','verify_stop','ssh_original','ssh_isolated','build_observer','fixture_open','opening','export_source','export_replica','import_source','import_replica','verify_source','verify_replica','build_helpers','handoff_probe']
     unit="sqlite-rsync-diagnostic-"+str(os.getpid())+str(modes.index(mode))+".service"
     sockdir=Path(tempfile.mkdtemp(prefix='sqr-'));collector=None;fault_trigger=None;blocked_previous=None;blocked_since=None
     copy_started=None
@@ -221,7 +221,7 @@ def main():
         if case.startswith('produce_'):
             operation=case.removeprefix('produce_')
             (root/'context.json').write_text(json.dumps({'case':operation,'binding':binding}))
-            stages=('ssh_isolated','build','fixture',operation,'export_source')+(('export_replica',) if operation=='copy' else ())
+            stages=('handoff_probe','ssh_isolated','build','fixture',operation,'export_source')+(('export_replica',) if operation=='copy' else ())
         else:
             kind=case.removeprefix('validate_')
             inbox=(code/'inbox').resolve(strict=True)

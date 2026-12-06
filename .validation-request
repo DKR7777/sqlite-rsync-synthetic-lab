@@ -1,1 +1,1 @@
-Synthetic separated integrity qualification: one actual copy, one stop during file IO, three bound validations. Fixed cache 64 MiB. No production. 2026-12-06.
+Synthetic bounded export probe, then one actual copy and independent source/replica validations. Previous stop refusal retained; no stop rerun. Fixed cache 64 MiB. No production. 2026-12-06 iteration 2.

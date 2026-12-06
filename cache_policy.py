@@ -14,4 +14,4 @@ def cache_reasons(main,wal):
     return ['source_residence_over_64MiB'] if main+wal>BOUND else []
 
 def monitor_source(mode):
-    return mode in {'fixture','fixture_open','opening','copy','stop','verify_copy','verify_stop'} or mode.startswith(('export_', 'import_', 'verify_'))
+    return mode in {'handoff_probe','fixture','fixture_open','opening','copy','stop','verify_copy','verify_stop'} or mode.startswith(('export_', 'import_', 'verify_'))
