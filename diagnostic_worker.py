@@ -1,5 +1,4 @@
 """Small fictitious SQLite reader plus 96 MiB of bounded concurrent writes."""
-import json
 import os
 from pathlib import Path
 import sqlite3
@@ -8,7 +7,6 @@ import threading
 import time
 from diagnostic_events import Emitter, safe_emit
 from representative_residency import resident, evict
-from reader_metrics import describe
 
 MIB=1024**2
 TARGET=8*MIB
@@ -16,6 +14,27 @@ WRITE_BYTES=96*MIB
 
 
 def blob(i,g):return i.to_bytes(4,'big')+g.to_bytes(4,'big')+bytes([g%251])*3800
+
+
+def read_queries(con,rows,phase,stop,emit):
+    """SQL reads and bounded socket events only; no disk measurement or fallback."""
+    con.executescript('PRAGMA query_only=ON; PRAGMA cache_size=-128; PRAGMA mmap_size=0')
+    emit('reader','reader_start');index=0;deadline=time.monotonic()
+    while not stop.is_set():
+        mode=phase[0];kind='archive' if index%5==4 else 'hot'
+        i=(index*7919)%rows+1 if kind=='archive' else (index*37)%256+1
+        emit('reader','query_begin',q=index+1,phase=mode,**{'class':kind})
+        start=time.monotonic();ok=False
+        try:
+            if kind=='archive':ok=con.execute('SELECT payload FROM padding WHERE id=?',(i,)).fetchone()==(blob(i,0),)
+            else:ok=con.execute('SELECT generation,payload FROM hot WHERE id=?',(i,)).fetchone()==(4,blob(i,4))
+        finally:
+            ms=(time.monotonic()-start)*1000
+            emit('reader','query_end',q=index+1,phase=mode,ms=ms,ok=ok,**{'class':kind})
+        if not ok:raise RuntimeError('invalid_synthetic_result')
+        index+=1
+        deadline+=.1;stop.wait(max(0,deadline-time.monotonic()))
+    emit('reader','reader_done')
 
 
 def main(root,sockpath):
@@ -54,37 +73,14 @@ def main(root,sockpath):
     emit('control','fixture',bytes=src.stat().st_size,rows=rows,wal=wal.stat().st_size,warm=warm,cold=sum(cold))
     phase=['baseline'];stop=threading.Event()
     def reader():
+        con=None
         try:
             con=sqlite3.connect('file:'+str(src)+'?mode=ro',uri=True,timeout=.25)
-            con.executescript('PRAGMA query_only=ON; PRAGMA cache_size=-128; PRAGMA mmap_size=0')
-            emit('reader','reader_start');index=0;data={};deadline=time.monotonic()
-            while not stop.is_set():
-                mode=phase[0];kind='archive' if index%5==4 else 'hot'
-                i=(index*7919)%rows+1 if kind=='archive' else (index*37)%256+1
-                emit('reader','query_begin',q=index+1,phase=mode,**{'class':kind})
-                start=time.monotonic();ok=False
-                try:
-                    if kind=='archive':ok=con.execute('SELECT payload FROM padding WHERE id=?',(i,)).fetchone()==(blob(i,0),)
-                    else:ok=con.execute('SELECT generation,payload FROM hot WHERE id=?',(i,)).fetchone()==(4,blob(i,4))
-                finally:
-                    ms=(time.monotonic()-start)*1000
-                    last_sql=emit('reader','query_end',q=index+1,phase=mode,ms=ms,ok=ok,**{'class':kind})
-                if not ok:os._exit(90)
-                d=data.setdefault(mode,{'start':start,'end':start,'all':[],'hot':[],'archive':[]})
-                d['end']=time.monotonic();d['all'].append(ms);d[kind].append(ms)
-                index+=1
-                if (index-1)%5==0:
-                    # Preserve the old write/rename path on purpose, with independent events.
-                    summary={k:{n:describe(v[n],v['end']-v['start']) for n in ('all','hot','archive')} for k,v in data.items()}
-                    raw=json.dumps(dict(phases=summary,queries=index,last_success_unix=time.time(),errors=0))
-                    emit('reader','publish_begin',last_sql=last_sql,bytes=len(raw))
-                    start=time.monotonic();tmp=root/'reader.json.tmp'
-                    tmp.write_text(raw);tmp.replace(root/'reader.json')
-                    emit('reader','publish_end',ms=(time.monotonic()-start)*1000)
-                deadline+=.1;stop.wait(max(0,deadline-time.monotonic()))
-            con.close();emit('reader','reader_done')
+            read_queries(con,rows,phase,stop,emit)
         except Exception:
             emit('reader','error');os._exit(91)
+        finally:
+            if con is not None:con.close()
     def writer():
         try:
             emit('writer','writer_begin',bytes=WRITE_BYTES)

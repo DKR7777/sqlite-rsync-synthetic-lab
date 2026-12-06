@@ -49,7 +49,9 @@ def safe_emit(emitter, role, kind, **fields):
 
 
 class Tracker:
-    def __init__(self):
+    def __init__(self, legacy_publication=True):
+        self.legacy_publication = legacy_publication
+        self.last_received = None
         self.seq = 0
         self.phase = 'setup'
         self.active = False
@@ -84,10 +86,13 @@ class Tracker:
             raise ValueError('invalid_query_class')
         if 'ok' in e and type(e['ok']) is not bool:
             raise ValueError('invalid_status')
+        if not self.legacy_publication and e['kind'] in {'publish_begin','publish_end'}:
+            raise ValueError('disk_publication_forbidden')
         lag = received - e['at']
         if lag < 0 or lag > 3 or (self.events and e['at'] < self.events[-1]['at']):
             raise ValueError('channel_delay_or_clock')
         self.max_lag_ms = max(self.max_lag_ms, lag*1000)
+        self.last_received = received
         self.seq = e['seq']; self.roles[e['role']] = e['tid']
         e = dict(e, received=received, delivery_ms=lag*1000)
         self.events.append(e)
@@ -124,7 +129,9 @@ class Tracker:
         return dict(phase=self.phase,queries=self.q,active=self.active,pending=self.pending,
                     pending_seconds=now-self.pending_at if self.pending_at is not None else 0,
                     sql_age=now-self.last_sql if self.last_sql is not None else None,
-                    published_sql_age=now-self.last_publish_sql if self.last_publish_sql is not None else None,
+                    published_sql_age=now-self.last_publish_sql if self.legacy_publication and self.last_publish_sql is not None else None,
+                    channel_age=now-self.last_received if self.last_received is not None else None,
+                    legacy_publication_enabled=self.legacy_publication,
                     consecutive_slow=self.slow,events=self.seq,max_delivery_ms=self.max_lag_ms,
                     writer_bytes=self.writer_bytes)
 
@@ -133,6 +140,7 @@ class Tracker:
         if self.slow>=2:result.append('concurrent_reader_two_slow_queries')
         if self.active:
             if now-self.last_sql>3:result.append('concurrent_reader_progress_lost')
-            # Keep the original published-progress guard as well as independent SQL evidence.
-            if now-self.last_publish_sql>3:result.append('legacy_measurement_stale')
+            if self.last_received is None or now-self.last_received>3:result.append('telemetry_channel_silent')
+            # Old diagnostic remains replayable; corrected reader has no disk publication.
+            if self.legacy_publication and now-self.last_publish_sql>3:result.append('legacy_measurement_stale')
         return result

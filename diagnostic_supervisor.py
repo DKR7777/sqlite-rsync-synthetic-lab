@@ -18,6 +18,7 @@ from cache_gate import cache_reasons
 from diagnostic_events import MAX_PACKET, Tracker
 from reader_metrics import describe
 from representative_residency import resident
+from stop_evidence import identity, stop_and_prove
 
 MIB=1024**2
 
@@ -35,8 +36,8 @@ class Collector:
         self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,65536)
         self.sock.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
         self.sock.bind(str(path));os.chmod(path,0o600)
-        self.rel=rel;self.tracker=Tracker();self.lock=threading.Lock()
-        self.stop=threading.Event();self.errors=[];self.members={};self.events=[]
+        self.rel=rel;self.tracker=Tracker(legacy_publication=False);self.lock=threading.Lock()
+        self.stop=threading.Event();self.errors=[];self.members={};self.events=[];self.identities={}
         self.thread=threading.Thread(target=self.run,daemon=True)
     def run(self):
         try:
@@ -54,6 +55,9 @@ class Collector:
                     if '0::'+self.rel not in Path('/proc',str(pid),'task',str(e['tid']),'cgroup').read_text().splitlines():
                         raise ValueError('thread_outside_cgroup')
                     self.members[key]=e['role']
+                    task_identity=identity(pid,e['tid'])
+                    if task_identity is None:raise ValueError('sender_identity_missing')
+                    self.identities[key]=task_identity
                 received=time.monotonic()
                 with self.lock:
                     self.tracker.accept(e,received)
@@ -64,6 +68,7 @@ class Collector:
             with self.lock:self.errors.append('collector_'+type(e).__name__)
     def close(self):
         self.stop.set();self.thread.join(timeout=2);self.sock.close()
+        return not self.thread.is_alive()
 
 
 def thread_states(collector):
@@ -88,8 +93,8 @@ def main():
     rel='/system.slice/'+unit;cg=Path('/sys/fs/cgroup'+rel)
     witness=http.server.ThreadingHTTPServer(('127.0.0.1',0),Witness)
     threading.Thread(target=witness.serve_forever,daemon=True).start()
-    out=dict(schema=1,scope='small_synthetic_diagnostic_only',production_access=False,
-             representative_copy=False,rsync_executed=False,reasons=[])
+    out=dict(schema=2,scope='small_synthetic_async_measurements',production_access=False,
+             representative_copy=False,rsync_executed=False,reader_disk_measurements=False,reasons=[])
     reasons=out['reasons'];created=False;collector=None;samples=[]
     checked=preflight.command
     try:
@@ -184,22 +189,25 @@ def main():
                 qs=[e for e in events if e['kind']=='query_end' and e['phase']==name]
                 out['reader_phases'][name]=describe([e['ms'] for e in qs],qs[-1]['at']-qs[0]['at'] if len(qs)>1 else 0)
             out['publication']=describe([e['ms'] for e in events if e['kind']=='publish_end'],0)
+            out['forbidden_reader_files_present']=[name for name in ('reader.json','reader.json.tmp') if (root/name).exists()]
+            if out['forbidden_reader_files_present']:reasons.append('reader_disk_measurements_found')
             out['max_channel_delivery_ms']=t.max_lag_ms
             out['writer_completed']=any(e['kind']=='writer_done' and e['bytes']==96*MIB for e in events)
             if not reasons and (not t.complete or not out['writer_completed'] or any(v['queries']<100 for v in out['reader_phases'].values())):reasons.append('incomplete_diagnostic')
         if created:
             try:
-                checked(['systemctl','stop',unit])
-                for _ in range(20):
-                    if not cg.exists():break
-                    time.sleep(.1)
-                out['cleanup_verified']=checked(['systemctl','show',unit,'--property=ActiveState','--value'])=='inactive' and not cg.exists()
-                if not out['cleanup_verified']:reasons.append('cleanup_unverified')
-                subprocess.run(['systemctl','reset-failed',unit],capture_output=True,check=False)
+                known=list(collector.identities.values()) if collector is not None else []
+                proof=stop_and_prove(unit,cg,known);out['stop_proof']=proof
+                out['cleanup_verified']=proof['cleanup_verified'];reasons+=proof['reasons']
+                # Preserve terminal state in evidence before clearing only this lab marker.
+                if proof['resources_gone']:
+                    subprocess.run(['systemctl','reset-failed',unit],capture_output=True,check=False)
             except Exception:reasons.append('stop_failed')
         else:out['cleanup_verified']=True
         if collector is not None:
-            if collector.thread.ident is not None:collector.close()
+            if collector.thread.ident is not None:
+                out['collector_stopped']=collector.close()
+                if not out['collector_stopped']:reasons.append('collector_stop_unverified')
             else:collector.sock.close()
         witness.shutdown();witness.server_close()
         if samples:
@@ -210,11 +218,11 @@ def main():
             out['max_memory_full_avg10']=max(max(s['psi']['full']['avg10'],s['worker_psi']['full']['avg10']) for s in samples)
         shutil.rmtree(root);shutil.rmtree(sockdir)
         out['synthetic_directory_removed']=not root.exists();out['socket_directory_removed']=not sockdir.exists()
-        out['reasons']=sorted(set(reasons));out['verdict']='SMALL_DIAGNOSTIC_COMPLETE' if not reasons else 'DIAGNOSTIC_STOPPED'
+        out['reasons']=sorted(set(reasons));out['verdict']='SMALL_ASYNC_READER_AND_STOP_PASS' if not reasons else 'DIAGNOSTIC_STOPPED'
         print('DIAGNOSTIC_JSON='+json.dumps(out,sort_keys=True),flush=True)
     return out
 
 
 if __name__=='__main__':
     result=main()
-    raise SystemExit(0 if result and result.get('verdict')=='SMALL_DIAGNOSTIC_COMPLETE' else 1)
+    raise SystemExit(0 if result and result.get('verdict')=='SMALL_ASYNC_READER_AND_STOP_PASS' else 1)

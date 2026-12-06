@@ -1,4 +1,4 @@
-name: Small synthetic reader and telemetry diagnostic
+name: Small synthetic reader with async measurements and stop proof
 on:
   workflow_dispatch:
   push:
@@ -24,7 +24,7 @@ jobs:
           git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
       - name: Numeric channel and fail-closed regression tests
-        run: python3 -B -m unittest -v test_preflight test_cache_gate test_reader_metrics test_diagnostic_events
+        run: python3 -B -m unittest -v test_preflight test_cache_gate test_reader_metrics test_diagnostic_events test_async_reader test_stop_evidence
       - name: Fresh preflight with unchanged resource limits
         run: python3 -B preflight.py
       - name: One supervised small diagnostic with private networking
