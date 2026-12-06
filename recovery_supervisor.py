@@ -66,6 +66,8 @@ def phase(root,code,mode,device,witness):
         created=True
         rel=checked(["systemctl","show",unit,"--property=ControlGroup","--value"])
         if rel!="/system.slice/"+unit: raise RuntimeError("cgroup_path")
+        if '0::'+rel in Path('/proc/self/cgroup').read_text().splitlines():raise RuntimeError('supervisor_inside_worker_cgroup')
+        result['supervisor_outside_worker_cgroup']=True
         cg=Path("/sys/fs/cgroup"+rel)
         caps={p:(cg/p).read_text().strip() for p in ("cpu.max","memory.max","memory.swap.max","io.max","pids.max")}
         result["caps"]=caps;reasons+=preflight.verify_caps(caps,device)

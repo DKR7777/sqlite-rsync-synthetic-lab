@@ -90,7 +90,11 @@ def stop_and_prove(unit,cg,known,io_probe=None):
         proof['stop_controls_unchanged']=False
     proof['known_identities']=list(remembered.values())
     if io_probe is not None:
-        proof['io_immediately_before_stop']=io_probe()
+        # A broken observer must never prevent the independent stop request.
+        try:proof['io_immediately_before_stop']=io_probe()
+        except Exception as e:
+            proof['io_immediately_before_stop']=None
+            proof['observation_errors'].append('io_'+type(e).__name__)
         proof['io_observation_monotonic']=time.monotonic()
     started=time.monotonic()
     proof['stop_request_monotonic']=started
