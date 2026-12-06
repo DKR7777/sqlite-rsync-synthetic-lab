@@ -1,5 +1,7 @@
 # Separate synthetic validation, 2026-12-06
 
+Final results: [complete copy/source/replica validation passed; stopped-source recovery remains unqualified](SEPARATED-RESULTS-2026-12-06.md). The measured evidence and exact limits are recorded there.
+
 This workflow contains only newly generated fictitious databases. No production access, recovery or inference is authorized.
 
 Initial run 47603860475: the corrected copy counters passed, but export exceeded the unchanged 64 MiB source+WAL guard (67,796,992 bytes). Range eviction did not keep residency bounded. The independent stop case was also refused because its final immediate-before-stop IO probe no longer saw blocked IO. All units and synthetic files were removed; no artifact was published. Neither refusal is waived.

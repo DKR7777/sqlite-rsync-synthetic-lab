@@ -1,0 +1,23 @@
+# Synthetic separated validation result — 2026-12-06
+
+**Representative copy plus complete source/replica validation: PASS in the synthetic Linux laboratory only. Complete stopped-source recovery: NOT QUALIFIED. Production recovery and inference remain unauthorized.**
+
+Run [47604794221](https://github.com/DKR7777/sqlite-rsync-synthetic-lab/actions/runs/47604794221), tested commit `db8b40742404c6bf54501bf3a0763ace622ccb92`: all four jobs passed (copy, source validation, replica validation, cleanup). Each workload job passed 95 Linux regression tests.
+
+The actual pinned sqlite3_rsync 3.54.1 variant copied a deterministic 1,677,742,080-byte database with a 33,882,912-byte WAL over private OpenSSH in **204.87 seconds**. This is the established READONLY-origin/bounded-pager variant, not an unmodified official binary. A concurrent reader completed 2,049 load queries; maximum latency **50.09 ms**. Source metadata stayed unchanged. Transfer counters are active/error checks, not whole-file coverage claims.
+
+The source and completed replica were exported as allowlisted synthetic files, with no SSH material or private configuration. Expected manifest SHA-256 values were conveyed independently as job outputs. The run ID, tested commit, raw/compressed byte lengths and SHA-256 were verified before SQL on fresh runners. The actual exported bytes were checked, not regenerated fixtures.
+
+Complete source verification took **608.51 seconds**, peak worker memory **21.16 MiB**, instrumented logical reads 5,067,080,580 bytes. Complete replica verification took **600.11 seconds**, peak worker memory **20.77 MiB**, logical reads 5,033,201,764 bytes. Both returned integrity_check=ok and matched the expected schema, generation 4, every one of 256 hot rows and 408,320 padding rows. Their schema/hot/padding logical digests are identical. File size/mtime/ctime stayed equal across each validation.
+
+The export/import prequalification used 96+32 MiB fictitious byte patterns, exact digest roundtrip, with a 1 MiB source+WAL cache peak. Representative export reached **34.57 MiB**, below the unchanged 64 MiB total source+WAL residency guard. Copy worker peak: **67.81 MiB**. Compilation peak, reported separately: **344.61 MiB**, below 384 MiB. No positive sampled memory PSI full avg10, memory-limit/OOM event or swap violation occurred. Minimum available RAM/disk across the final run: **14.39 / 81.55 GiB**.
+
+Workload caps remained 64 MiB source+WAL sampled cache, 384 MiB memory, swap zero, CPU 0.25, 16 tasks, 8 MiB/s I/O, 2 GiB file, 64 MiB WAL, 4/3 GiB initial/runtime host reserve, 15 GiB free disk, independent stop 3 seconds, unit 900 seconds/job 20 minutes. The old combined 400/600-second child timeouts were replaced by independent validation units under the existing 900-second unit limit. Compression/decompression/database work ran in supervised units; standard small compressed-artifact transport and checkout remain GitHub orchestration outside those cgroups.
+
+All worker cgroups/processes, sockets and synthetic directories were cleaned. The two synthetic artifacts were deleted by the cleanup job; the GitHub artifacts API was independently checked and returned an empty list. No database artifact is retained. Numeric logs and synthetic digests remain the evidence.
+
+Initial run [47603860475](https://github.com/DKR7777/sqlite-rsync-synthetic-lab/actions/runs/47603860475) is explicitly retained as failed. Its corrected copy passed, then export exceeded the 64 MiB guard (64.65625 MiB) and was stopped. Range eviction had not bounded cache; the exact kernel cause was not established. The final implementation uses 1 MiB reads and whole-file eviction advice on only the allowlisted immutable synthetic inode, qualified by the byte-pattern probe before the second copy. No resource guard was raised.
+
+The initial stop case was also refused: previously observed blocked file IO had completed immediately before the stop request (`io_not_blocked_at_stop_request`). Processes/cgroup disappeared in about 101.41 ms, but this is not accepted as stop during blocked IO. Its source was not fully validated, and that case was not rerun. The earlier delivery's positive stop observation cannot substitute for a linked stopped-source integrity proof on these files.
+
+Next distinct qualification: a genuinely observed stop during file IO, followed by this separately bounded full source validation. Live writers/WAL inode rotation, production shared-cache effects, WAN path, encrypted private destination, matching recovery keys and application recovery remain unqualified. The whole-file eviction used for fictitious evidence handoff is not a production backup prescription. No production service or active assistant session was accessed.
