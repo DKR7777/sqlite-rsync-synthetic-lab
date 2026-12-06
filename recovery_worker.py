@@ -148,32 +148,39 @@ def transfer(mode,sockpath):
     assert not rt.is_alive(),'reader_stop'
     assert stats()==meta['source_metadata'],'source_metadata_changed'
     counts=[json.loads(line) for line in (ROOT/'source-counters.jsonl').read_text().splitlines()]
-    assert sum(x['read_bytes'] for x in counts)>=meta['source_bytes'],'source_read_coverage'
-    assert all(x['advice_errors']==0 for x in counts),'source_eviction_errors'
     replica_counts=[json.loads(line) for line in (ROOT/'replica-counters.jsonl').read_text().splitlines()]
-    assert sum(x['written_bytes'] for x in replica_counts)>=meta['source_bytes'],'replica_write_coverage'
-    assert sum(x['flushes'] for x in replica_counts)>0 and all(x['failures']==0 for x in replica_counts),'replica_cache_control'
+    put('transfer-evidence.json',dict(seconds=duration,returncode=rc,source_counters=counts,replica_counters=replica_counts,source_metadata_unchanged=True,replica_bytes=target.stat().st_size))
+    # sqlite3_rsync omits its lock-byte page; byte totals are not a physical
+    # file-coverage proof. Complete logical content is verified in a dedicated validation job.
+    from transfer_accounting import check
+    check(counts,replica_counts)
     emit('control','phase',phase='done');emit('control','complete')
     return dict(replica_counters=replica_counts,seconds=duration,source_metadata_unchanged=True,source_counters=counts,transport='openssh_private_loopback',replica_bytes=target.stat().st_size)
 
 
-def verify(mode):
-    meta=json.loads((ROOT/'fixture.json').read_text())
-    assert stats()==meta['source_metadata'],'source_metadata_changed'
-    state('source_integrity',True)
-    # This subprocess uses the same bounded source read shim, including its 8 MiB/s cap.
-    env=dict(os.environ,LD_PRELOAD=str(ROOT/'cache_shim.so'),SYNTHETIC_SOURCE=str(ROOT/'source.sqlite'),SYNTHETIC_COUNTERS=str(ROOT/'verify-counters.jsonl'))
-    r=subprocess.run(['/usr/bin/python3','-B',str(CODE/'recovery_verify.py'),str(ROOT),'source'],env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=400)
-    assert r.returncode==0,'source_integrity_failed';source=json.loads(r.stdout)
-    assert stats()==meta['source_metadata'],'source_verification_changed_metadata'
-    result=dict(source=source,source_metadata_unchanged=True,source_physical_sha256_compared=False)
-    if mode=='verify_copy':
-        state('replica_integrity',True)
-        replica_env=dict(os.environ,LD_PRELOAD=str(ROOT/'replica_cache.so'),SYNTHETIC_REPLICA=str(ROOT/'replica.sqlite'),REPLICA_COUNTERS=str(ROOT/'verify-replica-counters.jsonl'))
-        r=subprocess.run(['/usr/bin/python3','-B',str(CODE/'recovery_verify.py'),str(ROOT),'replica'],env=replica_env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=600)
-        assert r.returncode==0,'replica_verification_failed';result['replica']=json.loads(r.stdout)
-    else:result['partial_promoted']=False
-    return result
+def verify_separate(kind):
+    names=json.loads((ROOT/'validation-metadata.json').read_text())
+    def current():
+        return {n:{k:getattr((ROOT/n).stat(),k) for k in ('st_size','st_mtime_ns','st_ctime_ns')} for n in names}
+    assert current()==names,'imported_metadata_changed_before_validation'
+    state(kind+'_integrity_and_full_content',True)
+    # Dedicated monitored unit: same RuntimeMaxSec=900; no old combined
+    # 400/600-second subprocess deadline and no concurrent validation unit.
+    counters=ROOT/('verify-counters.jsonl' if kind=='source' else 'verify-replica-counters.jsonl')
+    if kind=='source':
+        env=dict(os.environ,LD_PRELOAD=str(ROOT/'cache_shim.so'),SYNTHETIC_SOURCE=str(ROOT/'source.sqlite'),SYNTHETIC_COUNTERS=str(counters))
+    else:
+        env=dict(os.environ,LD_PRELOAD=str(ROOT/'replica_cache.so'),SYNTHETIC_REPLICA=str(ROOT/'replica.sqlite'),REPLICA_COUNTERS=str(counters))
+    started=time.monotonic()
+    child=subprocess.run(['/usr/bin/python3','-B',str(CODE/'recovery_verify.py'),str(ROOT),kind],env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    assert child.returncode==0,'full_validation_failed'
+    checked=json.loads(child.stdout)
+    assert current()==names,'validation_changed_file_metadata'
+    counts=[json.loads(line) for line in counters.read_text().splitlines()]
+    assert sum(x['read_bytes'] for x in counts)>0,'validation_instrumentation_missing'
+    assert all(x.get('advice_errors',0)==0 and x.get('failures',0)==0 for x in counts),'validation_cache_advice_failed'
+    return dict(validation=checked,file_metadata_unchanged=True,independent_unit=True,
+                seconds=time.monotonic()-started,counters=counts,validation_kind=kind)
 
 
 def main():
@@ -191,7 +198,7 @@ def main():
         if time.monotonic()>deadline:os._exit(96)
         time.sleep(.05)
     try:
-        if mode in ('copy','stop','verify_copy','verify_stop'):
+        if mode in ('copy','stop','export_source','verify_source'):
             result['source_mounts_readonly']=all(os.statvfs(ROOT/n).f_flag & os.ST_RDONLY for n in ('source.sqlite','source.sqlite-wal'))
             if not result['source_mounts_readonly']:raise RuntimeError('source_readonly_mount_unverified')
             put('source-protection.json',dict(main_readonly=True,wal_readonly=True,checked_before_sql=True))
@@ -212,7 +219,25 @@ def main():
             r=subprocess.run([str(ROOT/'ssh-run'),'lab','true'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             result['authentication_returncode']=r.returncode
             if r.returncode:raise RuntimeError('private_ssh_authentication_failed')
-        elif mode in ('verify_copy','verify_stop'):result.update(verify(mode))
+        elif mode in ('verify_source','verify_replica'):
+            if mode=='verify_replica':
+                assert os.statvfs(ROOT/'replica.sqlite').f_flag & os.ST_RDONLY,'replica_readonly_mount_unverified'
+            result.update(verify_separate(mode.removeprefix('verify_')))
+        elif mode=='build_helpers':
+            for name in ('cache_shim','replica_cache'):
+                r=subprocess.run(['cc','-O2','-shared','-fPIC',str(CODE/(name+'.c')),'-ldl','-o',str(ROOT/(name+'.so'))],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+                if r.returncode:raise RuntimeError('helper_compile_failed')
+            result['helpers_compiled']=True
+        elif mode.startswith('export_'):
+            from synthetic_handoff import pack
+            kind=mode.removeprefix('export_');context=json.loads((ROOT/'context.json').read_text())
+            state(mode,True)
+            if kind=='source':assert stats()==json.loads((ROOT/'fixture.json').read_text())['source_metadata'],'source_metadata_changed'
+            result.update(pack(ROOT,kind,context['case'],context['binding']))
+        elif mode.startswith('import_'):
+            from synthetic_handoff import unpack
+            spec=json.loads((ROOT/'import-spec.json').read_text());state(mode,True)
+            result.update(unpack(ROOT,Path(spec['inbox']),spec['expected'],mode.removeprefix('import_'),spec['binding']))
         else:raise RuntimeError('unknown_mode')
         result['status']='pass'
     except Exception as e:

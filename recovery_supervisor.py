@@ -32,7 +32,7 @@ def checked(args): return preflight.command(args)
 
 
 def phase(root,code,mode,device,witness):
-    modes=['build','fixture','copy','stop','verify_copy','verify_stop','ssh_original','ssh_isolated','build_observer','fixture_open','opening']
+    modes=['build','fixture','copy','stop','verify_copy','verify_stop','ssh_original','ssh_isolated','build_observer','fixture_open','opening','export_source','export_replica','import_source','import_replica','verify_source','verify_replica','build_helpers']
     unit="sqlite-rsync-diagnostic-"+str(os.getpid())+str(modes.index(mode))+".service"
     sockdir=Path(tempfile.mkdtemp(prefix='sqr-'));collector=None;fault_trigger=None;blocked_previous=None;blocked_since=None
     copy_started=None
@@ -54,8 +54,10 @@ def phase(root,code,mode,device,witness):
            "IOWriteBandwidthMax=/dev/block/"+device+" 8388608"]
     if mode!="build": props.append("PrivateNetwork=yes")
     binds=[]
-    if mode in ('copy','stop','verify_copy','verify_stop'):
+    if mode in ('copy','stop','export_source','verify_source'):
         binds += [str(root/n)+':'+str(root/n) for n in ('source.sqlite','source.sqlite-wal')]
+    if mode in ('export_replica','verify_replica'):
+        binds += [str(root/n)+':'+str(root/n) for n in ('replica.sqlite','replica.sqlite-wal') if (root/n).exists()]
     if mode in ('ssh_isolated','copy','stop'):
         # A fictitious, non-usable password field, visible only in this unit's mount namespace.
         # Never read or edit the runner's shadow file or any existing account.
@@ -166,7 +168,7 @@ def phase(root,code,mode,device,witness):
         reasons.append("supervisor_"+type(e).__name__)
     finally:
         # Capture partial progress even after a safety stop; never label it a pass.
-        for name in ("fixture","fixture-progress","transfer-pid","source-protection"):
+        for name in ("fixture","fixture-progress","transfer-pid","source-protection","transfer-evidence"):
             if (root/(name+".json")).exists():
                 result[name]=json.loads((root/(name+".json")).read_text())
         if created:
@@ -202,31 +204,54 @@ def phase(root,code,mode,device,witness):
 def main():
     if os.geteuid()!=0 or os.uname().sysname!="Linux": raise RuntimeError("root_linux_required")
     code=Path(__file__).resolve().parent
-    root=Path(tempfile.mkdtemp(prefix="sqlite-rsync-fictif-",dir=code))
     case=sys.argv[1]
-    if case not in ('copy','stop','ssh_original','ssh_isolated','opening'):raise ValueError('case')
-    out={"schema":1,"scope":"synthetic-only-ssh-recovery","case":case,"cache_limit_bytes":BOUND,"phases":[],"production_access":False}
+    if case not in ('produce_copy','produce_stop','validate_source','validate_replica'):raise ValueError('separate_case')
+    binding={'run_id':os.environ['LAB_RUN_ID'],'commit':os.environ['LAB_COMMIT']}
+    import re
+    assert re.fullmatch('[0-9]+',binding['run_id']) and re.fullmatch('[0-9a-f]{40}',binding['commit'])
+    root=Path(tempfile.mkdtemp(prefix="sqlite-rsync-fictif-",dir=code))
+    out={"schema":2,"scope":"synthetic-only-separated-validation","case":case,"binding":binding,"cache_limit_bytes":BOUND,"phases":[],"production_access":False}
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Witness)
     threading.Thread(target=server.serve_forever,daemon=True).start()
+    produced=False
     try:
         device=checked(["findmnt","-n","-o","MAJ:MIN","-T",str(root)])
         block=Path("/sys/dev/block",device).resolve()
         if (block/"partition").exists(): device=(block.parent/"dev").read_text().strip()
-        stages=('build_observer','fixture_open','opening') if case=='opening' else (case,) if case.startswith('ssh_') else ('ssh_isolated',"build","fixture",case,"verify_"+case)
+        if case.startswith('produce_'):
+            operation=case.removeprefix('produce_')
+            (root/'context.json').write_text(json.dumps({'case':operation,'binding':binding}))
+            stages=('ssh_isolated','build','fixture',operation,'export_source')+(('export_replica',) if operation=='copy' else ())
+        else:
+            kind=case.removeprefix('validate_')
+            inbox=(code/'inbox').resolve(strict=True)
+            assert inbox.parent==code and not (code/'inbox').is_symlink()
+            expected=os.environ['EXPECTED_MANIFEST'];assert re.fullmatch('[0-9a-f]{64}',expected)
+            (root/'import-spec.json').write_text(json.dumps({'inbox':str(inbox),'expected':expected,'binding':binding}))
+            stages=('build_helpers','import_'+kind,'verify_'+kind)
         for mode in stages:
             p=phase(root,code,mode,device,server);out["phases"].append(p)
             if p["status"]!="pass": break
-        if (root/"variant.patch").exists():
-            # Patch contains only upstream/generic laboratory source, no data.
-            (code/"variant.generated.patch").write_text((root/"variant.patch").read_text())
-        out["verdict"]="REPRESENTATIVE_SSH_CASE_PASS" if len(out["phases"])==len(stages) and all(x["status"]=="pass" for x in out["phases"]) else "NOT_QUALIFIED"
+        complete=len(out['phases'])==len(stages) and all(x['status']=='pass' for x in out['phases'])
+        if complete and case.startswith('produce_'):
+            outgoing=code/'outgoing';outgoing.mkdir(exist_ok=False)
+            for kind in ('source','replica'):
+                origin=root/('export_'+kind)
+                if origin.exists():origin.rename(outgoing/kind)
+            out['handoff']={p['worker']['kind']:p['worker']['manifest_sha256'] for p in out['phases'] if p['phase'].startswith('export_')}
+            produced=True
+        out['verdict']='SEPARATED_CASE_PASS' if complete else 'NOT_QUALIFIED'
+    except Exception as e:
+        out['error']=type(e).__name__;out['verdict']='NOT_QUALIFIED'
     finally:
-        server.shutdown();server.server_close()
-        # Only the fresh synthetic directory created above; no other path.
-        shutil.rmtree(root)
-        out["synthetic_directory_removed"]=not root.exists()
-        print("QUALIFICATION_JSON="+json.dumps(out,sort_keys=True),flush=True)
-    raise SystemExit(0 if out.get("verdict")=="REPRESENTATIVE_SSH_CASE_PASS" else 1)
+        server.shutdown();server.server_close();shutil.rmtree(root)
+        out['synthetic_directory_removed']=not root.exists()
+        if not case.startswith('produce_') and (code/'inbox').exists():
+            shutil.rmtree(code/'inbox');out['downloaded_bundle_removed']=not (code/'inbox').exists()
+        if produced and out['verdict']=='SEPARATED_CASE_PASS':
+            (code/'handoff.json').write_text(json.dumps(out['handoff'],sort_keys=True))
+        print('QUALIFICATION_JSON='+json.dumps(out,sort_keys=True),flush=True)
+    raise SystemExit(0 if out.get('verdict')=='SEPARATED_CASE_PASS' else 1)
 
 
 if __name__=="__main__": main()

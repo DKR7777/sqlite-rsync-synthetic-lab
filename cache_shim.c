@@ -1,5 +1,5 @@
 /* Lab-only Linux preload: advise eviction of reads of two synthetic files.
- * Advice is NOT a hard bound. An external mincore observer refuses >16 MiB.
+ * Advice is NOT a hard bound. The current recovery observer refuses source+WAL >64 MiB.
  * Do not use against a production database shared with another service. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
