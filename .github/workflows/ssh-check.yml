@@ -1,0 +1,29 @@
+name: Synthetic SSH authentication prerequisite only
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.ssh-check-request]
+permissions: {}
+jobs:
+  auth:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [ssh_original, ssh_isolated]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LAB_PUBLIC: ${{ github.event.repository.private == false }}
+    steps:
+      - name: Fetch only the public lab
+        run: |
+          test "$LAB_PUBLIC" = true
+          test "$GITHUB_REPOSITORY" = DKR7777/sqlite-rsync-synthetic-lab
+          git init -q .
+          git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Fresh preflight
+        run: python3 -B preflight.py
+      - name: Bounded private SSH check without database or transfer
+        run: sudo -n python3 -B recovery_supervisor.py ${{ matrix.case }}

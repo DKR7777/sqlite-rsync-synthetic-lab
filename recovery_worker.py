@@ -19,6 +19,7 @@ from diagnostic_events import Emitter,safe_emit
 ROOT=Path(sys.argv[2]).resolve() if len(sys.argv)>2 else None
 CODE=Path(__file__).resolve().parent
 OWNER=None
+SSH_DIAGNOSTIC=set()
 MIB=1024**2
 
 
@@ -50,10 +51,13 @@ def fixture():
     return meta
 
 
-def prepare_ssh():
+def prepare_ssh(isolated=True):
     for exe in ('/usr/bin/ssh','/usr/bin/ssh-keygen','/usr/sbin/sshd'):
         if not Path(exe).is_file():raise RuntimeError('ssh_prerequisite_missing')
     for name in ('host','client'):
+        # Reuse only the ephemeral pair generated in this fresh synthetic directory
+        # by the prerequisite phase; never consult a user's SSH directory.
+        if (ROOT/name).exists() and (ROOT/(name+'.pub')).exists():continue
         r=subprocess.run(['/usr/bin/ssh-keygen','-q','-t','ed25519','-N','','-C','synthetic-lab-only','-f',str(ROOT/name)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
         if r.returncode:raise RuntimeError('ephemeral_lab_key_generation')
     hosttype,hostpub,*_= (ROOT/'host.pub').read_text().split()
@@ -64,13 +68,14 @@ def prepare_ssh():
         ' StrictHostKeyChecking yes',' IdentitiesOnly yes',' BatchMode yes',
         ' UpdateHostKeys no',' ForwardAgent no',' ClearAllForwardings yes',
         ' PermitLocalCommand no',' ConnectTimeout 5',' LogLevel ERROR',' Compression no'])+'\n')
+    authorization=(['AuthorizedKeysFile none','AuthorizedKeysCommand /usr/bin/cat '+str(ROOT/'client.pub'),'AuthorizedKeysCommandUser root'] if isolated else ['AuthorizedKeysFile '+str(ROOT/'client.pub')])
     (ROOT/'sshd.conf').write_text('\n'.join([
         'Port 22222','ListenAddress 127.0.0.1','HostKey '+str(ROOT/'host'),
-        'PidFile '+str(ROOT/'sshd.pid'),'AuthorizedKeysFile '+str(ROOT/'client.pub'),
+        'PidFile '+str(ROOT/'sshd.pid'),*authorization,
         'PasswordAuthentication no','KbdInteractiveAuthentication no','UsePAM no',
         'PermitRootLogin prohibit-password','AuthenticationMethods publickey',
         'AllowUsers root','PermitTTY no','AllowTcpForwarding no','AllowAgentForwarding no',
-        'UseDNS no','PrintMotd no','LogLevel QUIET'])+'\n')
+        'UseDNS no','PrintMotd no','LogLevel VERBOSE'])+'\n')
     runtime=Path('/run/sshd')
     if not runtime.exists():runtime.mkdir(mode=0o755)
     origin=ROOT/'origin-run';client=ROOT/'ssh-run'
@@ -80,7 +85,18 @@ def prepare_ssh():
                      ' '+shlex.quote(str(ROOT/'rsync-lab'))+' "$@"\n')
     client.write_text('#!/bin/sh\nexec /usr/bin/ssh -F '+shlex.quote(str(ROOT/'client.conf'))+' "$@"\n')
     origin.chmod(0o700);client.chmod(0o700)
-    p=subprocess.Popen(['/usr/sbin/sshd','-D','-e','-f',str(ROOT/'sshd.conf')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    p=subprocess.Popen(['/usr/sbin/sshd','-D','-e','-f',str(ROOT/'sshd.conf')],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    def classify():
+        allowed={'account is locked':'account_locked','bad ownership or modes':'unsafe_authorized_key_path',
+                 'Accepted publickey':'publickey_accepted','Failed publickey':'publickey_rejected',
+                 'Could not open user':'authorized_file_unreadable','not allowed because':'account_not_allowed'}
+        for _ in range(128):
+            line=p.stderr.readline(4096)
+            if not line:break
+            for pattern,code in allowed.items():
+                if pattern.encode() in line:SSH_DIAGNOSTIC.add(code)
+            # Raw lines, fingerprints and authentication material are never saved or printed.
+    threading.Thread(target=classify,daemon=True).start()
     deadline=time.monotonic()+5
     while True:
         if p.poll() is not None:raise RuntimeError('sshd_start_failed')
@@ -171,12 +187,18 @@ def main():
         if mode=='build':state('build');result.update(build(ROOT,CODE))
         elif mode=='fixture':result.update(fixture())
         elif mode in ('copy','stop'):result.update(transfer(mode,sys.argv[3]))
+        elif mode in ('ssh_original','ssh_isolated'):
+            state('ssh_prerequisite_check');prepare_ssh(mode=='ssh_isolated')
+            r=subprocess.run([str(ROOT/'ssh-run'),'lab','true'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+            result['authentication_returncode']=r.returncode
+            if r.returncode:raise RuntimeError('private_ssh_authentication_failed')
         elif mode in ('verify_copy','verify_stop'):result.update(verify(mode))
         else:raise RuntimeError('unknown_mode')
         result['status']='pass'
     except Exception as e:
         import re
         result['error']=str(e) if re.fullmatch('[a-z0-9_]+',str(e)) else type(e).__name__
+    result['ssh_diagnostic']=sorted(SSH_DIAGNOSTIC)
     put(mode+'-result.json',result)
     time.sleep(20)
 

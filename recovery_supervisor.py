@@ -32,7 +32,7 @@ def checked(args): return preflight.command(args)
 
 
 def phase(root,code,mode,device,witness):
-    modes=['build','fixture','copy','stop','verify_copy','verify_stop']
+    modes=['build','fixture','copy','stop','verify_copy','verify_stop','ssh_original','ssh_isolated']
     unit="sqlite-rsync-diagnostic-"+str(os.getpid())+str(modes.index(mode))+".service"
     sockdir=Path(tempfile.mkdtemp(prefix='sqr-'));collector=None;fault_trigger=None;blocked_previous=None;blocked_since=None
     copy_started=None
@@ -52,6 +52,12 @@ def phase(root,code,mode,device,witness):
            "IOReadBandwidthMax=/dev/block/"+device+" 8388608",
            "IOWriteBandwidthMax=/dev/block/"+device+" 8388608"]
     if mode!="build": props.append("PrivateNetwork=yes")
+    if mode in ('ssh_isolated','copy','stop'):
+        # A fictitious, non-usable password field, visible only in this unit's mount namespace.
+        # Never read or edit the runner's shadow file or any existing account.
+        shadow=root/'synthetic-shadow'
+        shadow.write_text('root:synthetic-disabled-password:0:0:99999:7:::\n');shadow.chmod(0o600)
+        props.append('BindReadOnlyPaths='+str(shadow)+':/etc/shadow')
     created=False; previous=first; cpu_busy=0.;slow=0;last_log=0
     try:
         if mode in ('copy','stop'):collector=Collector(sockdir/'events','/system.slice/'+unit)
@@ -184,7 +190,7 @@ def main():
     code=Path(__file__).resolve().parent
     root=Path(tempfile.mkdtemp(prefix="sqlite-rsync-fictif-",dir=code))
     case=sys.argv[1]
-    if case not in ('copy','stop'):raise ValueError('case')
+    if case not in ('copy','stop','ssh_original','ssh_isolated'):raise ValueError('case')
     out={"schema":1,"scope":"synthetic-only-ssh-recovery","case":case,"phases":[],"production_access":False}
     server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Witness)
     threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -192,13 +198,14 @@ def main():
         device=checked(["findmnt","-n","-o","MAJ:MIN","-T",str(root)])
         block=Path("/sys/dev/block",device).resolve()
         if (block/"partition").exists(): device=(block.parent/"dev").read_text().strip()
-        for mode in ("build","fixture",case,"verify_"+case):
+        stages=(case,) if case.startswith('ssh_') else ('ssh_isolated',"build","fixture",case,"verify_"+case)
+        for mode in stages:
             p=phase(root,code,mode,device,server);out["phases"].append(p)
             if p["status"]!="pass": break
         if (root/"variant.patch").exists():
             # Patch contains only upstream/generic laboratory source, no data.
             (code/"variant.generated.patch").write_text((root/"variant.patch").read_text())
-        out["verdict"]="REPRESENTATIVE_SSH_CASE_PASS" if len(out["phases"])==4 and all(x["status"]=="pass" for x in out["phases"]) else "NOT_QUALIFIED"
+        out["verdict"]="REPRESENTATIVE_SSH_CASE_PASS" if len(out["phases"])==len(stages) and all(x["status"]=="pass" for x in out["phases"]) else "NOT_QUALIFIED"
     finally:
         server.shutdown();server.server_close()
         # Only the fresh synthetic directory created above; no other path.
