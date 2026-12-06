@@ -71,9 +71,11 @@ def verdict(after,identities,unit,rc,first_gone,stable):
                 stop_safety_pass=not reasons,reasons=reasons)
 
 
-def stop_and_prove(unit,cg,known,io_probe=None):
+def stop_and_prove(unit,cg,known,io_probe=None,expected_io=None,only_if_current=False):
     if not re.fullmatch(r'sqlite-rsync-diagnostic-[0-9]+\.service',unit):raise ValueError('unit_scope')
     if str(cg)!='/sys/fs/cgroup/system.slice/'+unit:raise ValueError('cgroup_scope')
+    if only_if_current and (io_probe is None or not expected_io or expected_io.get('state')!='D'):
+        raise ValueError('blocked_candidate_required')
     proof=dict(snapshots=[],observation_errors=[])
     remembered={(x['pid'],x['tid'],x['start_ticks']):x for x in known}
     try:
@@ -96,9 +98,18 @@ def stop_and_prove(unit,cg,known,io_probe=None):
             proof['io_immediately_before_stop']=None
             proof['observation_errors'].append('io_'+type(e).__name__)
         proof['io_observation_monotonic']=time.monotonic()
+        if only_if_current:
+            proof['io_at_request_matches_candidate']=proof['io_immediately_before_stop']==expected_io
+            # Only a normal expired observation defers the experimental stop.
+            # Observer/control errors still issue the independent safety stop
+            # and produce a failed qualification. No limits are relaxed.
+            if (not proof['io_at_request_matches_candidate'] and
+                    not proof['observation_errors'] and proof['stop_controls_unchanged']):
+                return None
     started=time.monotonic()
     proof['stop_request_monotonic']=started
     command=subprocess.Popen(['systemctl','stop',unit],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    proof['stop_command_spawned_monotonic']=time.monotonic()
     first_gone=None;consecutive=0;last=dict(present=True,pids=[],tids=[],populated=None,nodes=None);ids=[]
     try:
         while time.monotonic()-started<=OBSERVATION_SECONDS:

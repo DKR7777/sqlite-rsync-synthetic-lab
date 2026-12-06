@@ -1,0 +1,120 @@
+name: Observed blocked IO stop and complete stopped-source integrity
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.stop-integrity-request]
+permissions: {}
+concurrency:
+  group: synthetic-recovery-qualification
+  cancel-in-progress: false
+jobs:
+  stop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LAB_PUBLIC: ${{ github.event.repository.private == false }}
+    outputs:
+      source: ${{ steps.handoff.outputs.source }}
+    steps:
+      - name: Fetch only the public synthetic lab at its triggering commit
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = DKR7777/sqlite-rsync-synthetic-lab
+          git init -q .
+          git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Regression tests
+        run: python3 -B -m unittest discover -p 'test_*.py'
+      - name: Fresh preflight on this runner
+        run: python3 -B preflight.py
+      - name: One supervised stop during observed file IO and bounded source export
+        run: sudo -n env LAB_RUN_ID="$GITHUB_RUN_ID" LAB_COMMIT="$GITHUB_SHA" python3 -B recovery_supervisor.py produce_stop
+      - name: Bind handoff manifests to this run
+        id: handoff
+        run: |
+          python3 -B - <<'PYOUT'
+          import json,os,re
+          data=json.load(open('handoff.json'))
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              for name,digest in data.items():
+                  assert name in ('source','replica') and re.fullmatch('[0-9a-f]{64}',digest)
+                  out.write(name+'='+digest+'\n')
+          PYOUT
+      - name: Publish only synthetic stopped source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-stop-source-${{ github.run_id }}
+          path: outgoing/source/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Remove bounded local synthetic handoff
+        if: always()
+        run: |
+          sudo -n python3 -B - <<'PYOUT'
+          from pathlib import Path
+          import shutil
+          p=Path.cwd()/'outgoing'
+          if p.exists():
+              assert not p.is_symlink()
+              shutil.rmtree(p)
+          print('LOCAL_HANDOFF_REMOVED='+str(not p.exists()))
+          PYOUT
+  validate_source:
+    needs: [stop]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LAB_PUBLIC: ${{ github.event.repository.private == false }}
+      EXPECTED_MANIFEST: ${{ needs.stop.outputs.source }}
+    steps:
+      - name: Fetch only the public synthetic lab at its triggering commit
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = DKR7777/sqlite-rsync-synthetic-lab
+          git init -q .
+          git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Regression tests
+        run: python3 -B -m unittest discover -p 'test_*.py'
+      - name: Fresh preflight on this runner
+        run: python3 -B preflight.py
+      - name: Receive the bounded synthetic bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: synthetic-stop-source-${{ github.run_id }}
+          path: inbox
+      - name: Verify bytes then full SQLite integrity and all synthetic rows
+        run: sudo -n env LAB_RUN_ID="$GITHUB_RUN_ID" LAB_COMMIT="$GITHUB_SHA" EXPECTED_MANIFEST="$EXPECTED_MANIFEST" python3 -B recovery_supervisor.py validate_source
+      - name: Remove any downloaded bundle after an early failure
+        if: always()
+        run: |
+          sudo -n python3 -B - <<'PYOUT'
+          from pathlib import Path
+          import shutil
+          p=Path.cwd()/'inbox'
+          if p.exists():
+              assert not p.is_symlink()
+              shutil.rmtree(p)
+          print('INBOX_REMOVED='+str(not p.exists()))
+          PYOUT
+  cleanup:
+    if: always()
+    needs: [stop, validate_source]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Fetch only the public synthetic lab at its triggering commit
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = DKR7777/sqlite-rsync-synthetic-lab
+          git init -q .
+          git -c credential.helper= fetch -q --depth=1 https://github.com/DKR7777/sqlite-rsync-synthetic-lab.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Delete only this run's allowlisted synthetic artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -B artifact_cleanup.py

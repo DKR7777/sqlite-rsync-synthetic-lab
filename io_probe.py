@@ -19,7 +19,14 @@ def blocked_file_io(pid,root,proc=Path('/proc')):
         path=os.readlink(base/'fd'/str(fd))
         allowed={str(root/n):n for n in ('source.sqlite','source.sqlite-wal','replica.sqlite','replica.sqlite-journal','replica.sqlite-wal','partial.sqlite','partial.sqlite-journal','partial.sqlite-wal')}
         if path not in allowed:return None
-        return dict(pid=int(pid),state='D',wchan=wchan,syscall_number=number,syscall=SYSCALLS[number],file_role=allowed[path])
+        # /proc reads are not atomic. Reject a sample that changes during the
+        # observation; do not retain syscall arguments or pointer values.
+        again=(base/'stat').read_text().rsplit(')',1)[1].split()
+        if again[0]!='D' or again[19]!=stat[19]:return None
+        if (base/'wchan').read_text().strip()!=wchan:return None
+        if (base/'syscall').read_text().split()!=call:return None
+        if os.readlink(base/'fd'/str(fd))!=path:return None
+        return dict(pid=int(pid),start_ticks=int(stat[19]),state='D',wchan=wchan,syscall_number=number,syscall=SYSCALLS[number],file_role=allowed[path])
     except (FileNotFoundError,ProcessLookupError,ValueError,IndexError):return None
 
 

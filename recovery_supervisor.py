@@ -35,7 +35,7 @@ def phase(root,code,mode,device,witness):
     modes=['build','fixture','copy','stop','verify_copy','verify_stop','ssh_original','ssh_isolated','build_observer','fixture_open','opening','export_source','export_replica','import_source','import_replica','verify_source','verify_replica','build_helpers','handoff_probe']
     unit="sqlite-rsync-diagnostic-"+str(os.getpid())+str(modes.index(mode))+".service"
     sockdir=Path(tempfile.mkdtemp(prefix='sqr-'));collector=None;fault_trigger=None;blocked_previous=None;blocked_since=None
-    copy_started=None
+    copy_started=None;performed_stop=None;expired_candidates=0
     cg=None;started=time.monotonic();reasons=[];samples=[];result={"phase":mode}
     first=preflight.snapshot(root)
     reasons+=preflight.gate(first,initial=True)
@@ -99,6 +99,7 @@ def phase(root,code,mode,device,witness):
             if reasons:raise RuntimeError("initial_cache_guard")
         (root/"GO").touch()
         while not reasons:
+            candidate=None
             tick=time.monotonic();(root/"lease").touch()
             s=preflight.snapshot(root);s["elapsed"]=tick-started
             reasons+=preflight.gate(s,first)
@@ -139,7 +140,7 @@ def phase(root,code,mode,device,witness):
                 if copy_started is None:copy_started=tick
                 probe=group_blocked_io(cg,root);s['blocked_file_io']=probe
                 if probe and blocked_previous==probe:
-                    if tick-blocked_since>=.1:fault_trigger=probe
+                    if tick-blocked_since>=.1:candidate=probe
                 else:
                     blocked_previous=probe;blocked_since=tick
                 if tick-copy_started>650:reasons.append('no_sustained_blocked_file_io_observed')
@@ -150,6 +151,18 @@ def phase(root,code,mode,device,witness):
             slow=slow+1 if latency>250 else 0
             if status!=200 or slow>=2: reasons.append("witness_health")
             if s["elapsed"]>900: reasons.append("duration")
+            if candidate and not reasons:
+                known=list(collector.identities.values()) if collector is not None else []
+                # All health/resource gates above are still applied. The final
+                # IO observation and request are adjacent inside this function;
+                # no logging or fixture reads intervene between them.
+                attempted=stop_and_prove(unit,cg,known,lambda:group_blocked_io(cg,root),
+                                         expected_io=candidate,only_if_current=True)
+                if attempted is None:
+                    expired_candidates+=1;blocked_previous=None;blocked_since=None
+                else:
+                    performed_stop=attempted;fault_trigger=candidate
+            s['expired_candidates_before_request']=expired_candidates
             s["reasons"]=list(reasons);samples.append(s)
             if tick-last_log>.5 or reasons or fault_trigger:
                 print("SAMPLE_JSON="+json.dumps(s,sort_keys=True),flush=True);last_log=tick
@@ -174,7 +187,7 @@ def phase(root,code,mode,device,witness):
         if created:
             try:
                 known=list(collector.identities.values()) if collector is not None else []
-                proof=stop_and_prove(unit,cg,known,(lambda: group_blocked_io(cg,root)) if fault_trigger else None)
+                proof=performed_stop if performed_stop is not None else stop_and_prove(unit,cg,known)
                 result['stop_proof']=proof;result['cleanup_verified']=proof['cleanup_verified'];reasons+=proof['reasons']
                 if proof['resources_gone']:subprocess.run(['systemctl','reset-failed',unit],capture_output=True,check=False)
             except Exception as e:reasons.append('stop_proof_'+type(e).__name__)
@@ -192,6 +205,9 @@ def phase(root,code,mode,device,witness):
             if mode=='copy' and not reasons and (not tracker.complete or any(x['queries']<100 for x in result['reader_phases'].values())):reasons.append('incomplete_reader_coverage')
             if collector.errors:reasons.append('collector_error')
         if mode=='stop' and not fault_trigger:reasons.append('blocked_io_stop_not_executed')
+        if mode=='stop':
+            result['expired_candidates_before_request']=expired_candidates
+            result['experimental_stop_commands']=1 if performed_stop is not None else 0
         shutil.rmtree(sockdir);result['socket_removed']=not sockdir.exists()
         result["reasons"]=sorted(set(reasons));result["status"]="pass" if not reasons else "refused"
         result["sample_count"]=len(samples)

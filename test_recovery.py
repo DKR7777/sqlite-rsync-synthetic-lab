@@ -3,6 +3,7 @@ import ast
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from io_probe import blocked_file_io
 
 
@@ -39,6 +40,24 @@ class IOProbeTests(unittest.TestCase):
     def test_journal_commit_wait_on_actual_file_sync(self):
         self.set_observation('D','jbd2_log_wait_commit','75 0x3 0 0 0',self.root/'partial.sqlite')
         self.assertEqual(blocked_file_io(42,self.root,self.proc)['syscall'],'fdatasync')
+    def test_state_changes_during_probe_are_rejected(self):
+        original=Path.read_text;seen=[0]
+        def read(path,*args,**kwargs):
+            value=original(path,*args,**kwargs)
+            if path==self.p/'stat':
+                seen[0]+=1
+                if seen[0]>1:value=value.replace(') D ',') R ')
+            return value
+        with patch.object(Path,'read_text',read):self.assertIsNone(blocked_file_io(42,self.root,self.proc))
+    def test_syscall_changes_during_probe_are_rejected(self):
+        original=Path.read_text;seen=[0]
+        def read(path,*args,**kwargs):
+            value=original(path,*args,**kwargs)
+            if path==self.p/'syscall':
+                seen[0]+=1
+                if seen[0]>1:return '230 0x3 0 0 0'
+            return value
+        with patch.object(Path,'read_text',read):self.assertIsNone(blocked_file_io(42,self.root,self.proc))
 
 
 if __name__=='__main__':unittest.main()
