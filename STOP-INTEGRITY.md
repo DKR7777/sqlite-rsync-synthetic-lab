@@ -1,5 +1,7 @@
 # One synthetic stop-in-file-IO and source-integrity qualification
 
+Final measured result: [observed file-IO stop and complete stopped-source integrity PASS in the synthetic lab](STOP-INTEGRITY-RESULTS-2026-12-06.md). Production recovery/inference remain unqualified.
+
 This workflow uses only a newly generated fictitious representative SQLite database (1,600 MiB nominal, 32 MiB representative WAL), the established pinned sqlite3_rsync variant, private OpenSSH and a concurrent fictitious reader. No production service or active assistant session is accessed.
 
 The previous candidate expired while the supervisor was recording metadata and logging before its final stop probe. The experimental stop now occurs inside the monitoring loop, after all current resource/health checks and before logging or fixture reads. Process identities and unit controls are collected first. The observer then rereads actual /proc state, start ticks, kernel wait, syscall and allowlisted file descriptor to reject inconsistent snapshots. Only enum/numeric evidence is retained, never syscall pointer arguments or command contents.
